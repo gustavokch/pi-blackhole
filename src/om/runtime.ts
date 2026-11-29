@@ -218,9 +218,10 @@ export class Runtime {
     retryAfter: 0,
   };
   /** Set when the host inline-compaction adapter reports permanent
-   * unavailability (pi version lacks the API). Mirrors the structural
-   * shape of InlineCompactionAdapterStatus without importing it. */
-  inlineCompactionAdapterStatus?: { supported: boolean; reason?: string };
+   * unavailability (pi version lacks the API), or the host's own background
+   * compaction mode (omp). Mirrors the structural shape of
+   * InlineCompactionAdapterStatus without importing it. */
+  inlineCompactionAdapterStatus?: { supported: boolean; reason?: string; backgroundMode?: string };
   /** One-shot guard for the settled-fallback user notification. */
   inlineCompactionWarningEmitted = false;
   /** Count of scheduled auto-compactions skipped because the extension ctx went

@@ -1197,6 +1197,200 @@ describe("non-persisted session inline fallback (issue #92)", () => {
   });
 });
 
+describe("host background compaction (omp)", () => {
+  beforeEach(() => {
+    vi.useFakeTimers();
+  });
+
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
+  interface HostCompactOptions {
+    mode?: string;
+    onComplete?: (result?: unknown) => void;
+    onError?: (error: Error) => void;
+  }
+
+  /**
+   * omp's `ctx.compact`: returns the compaction's promise, which settles after
+   * the host commits at a later tool-turn boundary. The host calls
+   * `onComplete` before resolving and `onError` before rejecting; each test
+   * drives those steps explicitly.
+   */
+  function hostCompact() {
+    const { promise, resolve, reject } = Promise.withResolvers<void>();
+    const compact = vi.fn((_options: HostCompactOptions) => promise);
+    const options = (): HostCompactOptions => {
+      const call = compact.mock.calls[0];
+      if (!call) throw new Error("ctx.compact was not called");
+      return call[0];
+    };
+    return { compact, resolve, reject, options };
+  }
+
+  async function flushMicrotasks(): Promise<void> {
+    for (let i = 0; i < 5; i++) await Promise.resolve();
+  }
+
+  function backgroundHandler(args: Parameters<typeof captureHandler>[0] = {}) {
+    const captured = captureHandler({
+      compactAfterTokens: 3,
+      midRunCompaction: "resume",
+      ...args,
+    });
+    captured.runtime.inlineCompactionAdapterStatus = {
+      supported: true,
+      backgroundMode: "handoff",
+    } as { supported: boolean; reason?: string };
+    return captured;
+  }
+
+  it("H1: starts the host's background mode instead of the Pi adapter", async () => {
+    const { turnHandler, inlineCompact } = backgroundHandler();
+    const host = hostCompact();
+    const ctx = fakeCtx([dueBranch], { compact: host.compact });
+
+    await turnHandler(turnEnd(), ctx);
+
+    expect(host.compact).toHaveBeenCalledOnce();
+    expect(host.options().mode).toBe("handoff");
+    expect(inlineCompact).not.toHaveBeenCalled();
+  });
+
+  it("H2: returns before the host commits and keeps the compaction in flight", async () => {
+    const { turnHandler, runtime } = backgroundHandler();
+    const host = hostCompact();
+    const ctx = fakeCtx([dueBranch], { compact: host.compact });
+
+    await turnHandler(turnEnd(), ctx);
+    await flushMicrotasks();
+
+    expect(runtime.compactInFlight).toBe(true);
+  });
+
+  it("H3: a later turn_end does not start a second compaction while one is pending", async () => {
+    const { turnHandler } = backgroundHandler();
+    const host = hostCompact();
+    const ctx = fakeCtx([dueBranch, dueBranch], { compact: host.compact });
+
+    await turnHandler(turnEnd(), ctx);
+    await turnHandler(turnEnd(), ctx);
+
+    expect(host.compact).toHaveBeenCalledOnce();
+  });
+
+  it("H4: host completion clears the in-flight flag and the retry backoff", async () => {
+    const { turnHandler, runtime } = backgroundHandler();
+    runtime.midRunCompactionRetry = { failures: 2, retryAfter: 0 };
+    const host = hostCompact();
+    const ctx = fakeCtx([dueBranch], { compact: host.compact });
+
+    await turnHandler(turnEnd(), ctx);
+    host.options().onComplete?.({ summary: "blackhole summary" });
+    host.resolve();
+    await flushMicrotasks();
+
+    expect(runtime.compactInFlight).toBe(false);
+    expect(runtime.midRunCompactionRetry).toEqual({ failures: 0, retryAfter: 0 });
+  });
+
+  it("H5: a host error records backoff and tells the user", async () => {
+    const { turnHandler, runtime } = backgroundHandler();
+    const host = hostCompact();
+    const ctx = fakeCtx([dueBranch], { compact: host.compact });
+
+    await turnHandler(turnEnd(), ctx);
+    const error = new Error("Conversation changed while compacting; discarded the summary");
+    host.options().onError?.(error);
+    host.reject(error);
+    await flushMicrotasks();
+
+    expect(runtime.compactInFlight).toBe(false);
+    expect(runtime.midRunCompactionRetry.failures).toBe(1);
+    expect(ctx.ui.notify).toHaveBeenCalledWith(
+      expect.stringContaining("transparent mid-run compaction failed: Conversation changed"),
+      "error",
+    );
+  });
+
+  it("H6: a cancelled host compaction records backoff without an error notice", async () => {
+    const { turnHandler, runtime } = backgroundHandler();
+    const host = hostCompact();
+    const ctx = fakeCtx([dueBranch], { compact: host.compact });
+
+    await turnHandler(turnEnd(), ctx);
+    const error = new Error("Compaction cancelled");
+    host.options().onError?.(error);
+    host.reject(error);
+    await flushMicrotasks();
+
+    expect(runtime.midRunCompactionRetry.failures).toBe(1);
+    expect(ctx.ui.notify).not.toHaveBeenCalledWith(expect.anything(), "error");
+  });
+
+  it("H7: a host refusal that skips onError still settles the attempt", async () => {
+    const { turnHandler, runtime } = backgroundHandler();
+    const host = hostCompact();
+    const ctx = fakeCtx([dueBranch], { compact: host.compact });
+
+    await turnHandler(turnEnd(), ctx);
+    host.reject(new Error("Compaction already in progress"));
+    await flushMicrotasks();
+
+    expect(runtime.compactInFlight).toBe(false);
+    expect(runtime.midRunCompactionRetry.failures).toBe(1);
+  });
+
+  it("H8: a host that resolves without running the compaction counts as a failure", async () => {
+    const { turnHandler, runtime } = backgroundHandler();
+    const host = hostCompact();
+    const ctx = fakeCtx([dueBranch], { compact: host.compact });
+
+    await turnHandler(turnEnd(), ctx);
+    host.resolve();
+    await flushMicrotasks();
+
+    expect(runtime.compactInFlight).toBe(false);
+    expect(runtime.midRunCompactionRetry.failures).toBe(1);
+  });
+
+  it("H9: a synchronous ctx.compact throw records backoff instead of escaping", async () => {
+    const { turnHandler, runtime } = backgroundHandler();
+    const compact = vi.fn(() => {
+      throw new Error("compact exploded");
+    });
+    const ctx = fakeCtx([dueBranch], { compact });
+
+    await turnHandler(turnEnd(), ctx);
+
+    expect(runtime.compactInFlight).toBe(false);
+    expect(runtime.midRunCompactionRetry.failures).toBe(1);
+  });
+
+  it("H10: non-persisted sessions with mid-run compaction off also use the background mode", async () => {
+    const { turnHandler, inlineCompact } = backgroundHandler({ midRunCompaction: "off" });
+    const host = hostCompact();
+    const ctx = fakeCtx([dueBranch], { compact: host.compact });
+    ctx.sessionManager.isPersisted = vi.fn(() => false);
+
+    await turnHandler(turnEnd(), ctx);
+
+    expect(host.options().mode).toBe("handoff");
+    expect(inlineCompact).not.toHaveBeenCalled();
+  });
+
+  it("H11: pause mode keeps its run-interrupting compaction without a host mode", async () => {
+    const { turnHandler } = backgroundHandler({ midRunCompaction: "pause" });
+    const host = hostCompact();
+    const ctx = fakeCtx([dueBranch], { compact: host.compact });
+
+    await turnHandler(turnEnd(), ctx);
+
+    expect(host.options().mode).toBeUndefined();
+  });
+});
+
 describe("mid-run compaction cancellation resilience", () => {
   it("M15: cancelled inline compaction suspends retries without injecting continuation", async () => {
     const inlineCompact = vi.fn(async () => {

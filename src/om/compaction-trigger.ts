@@ -291,6 +291,12 @@ async function handleTurnEnd(
 
   runtime.compactInFlight = true;
 
+  const backgroundMode = runtime.inlineCompactionAdapterStatus?.backgroundMode;
+  if (inlineMode && backgroundMode) {
+    startHostBackgroundCompaction(ctx, runtime, backgroundMode, dbg);
+    return;
+  }
+
   if (inlineMode) {
     try {
       await inlineCompact(ctx.sessionManager);
@@ -381,6 +387,85 @@ async function handleTurnEnd(
       }
     },
   });
+}
+
+/** The slice of omp's handler ctx the background path uses. */
+interface HostBackgroundCompactContext {
+  hasUI?: boolean;
+  ui?: { notify: (message: string, type?: "warning" | "info" | "error") => void };
+  /** omp forwards `mode` to `AgentSession.compact` and returns its promise. */
+  compact(options: {
+    mode: string;
+    onComplete: () => void;
+    onError: (error: unknown) => void;
+  }): unknown;
+}
+
+/**
+ * omp: hand the compaction to the host's background mode instead of patching
+ * its AgentSession. The host snapshots the branch, takes the compaction from
+ * session_before_compact (Blackhole's own summary) and commits it at its next
+ * tool-turn boundary without aborting the run. This returns at once, since
+ * awaiting the commit would hold the turn_end handler across that boundary;
+ * `compactInFlight` stays set until the host settles.
+ */
+function startHostBackgroundCompaction(
+  ctx: HostBackgroundCompactContext,
+  runtime: Runtime,
+  mode: string,
+  dbg: (ev: string, d?: Record<string, unknown>) => void,
+): void {
+  const hasUI = ctx.hasUI ?? false;
+  const ui = ctx.ui;
+  let settled = false;
+  const complete = () => {
+    if (settled) return;
+    settled = true;
+    runtime.compactInFlight = false;
+    resetMidRunRetry(runtime);
+    dbg("compaction_trigger.turn_end.background_complete", { mode });
+    runtime.tryEmitInfo(hasUI, ui, "Observational memory: transparent mid-run compaction complete");
+  };
+  const fail = (error: unknown) => {
+    if (settled) return;
+    settled = true;
+    runtime.compactInFlight = false;
+    const message = getErrorMessage(error);
+    const delay = recordMidRunFailure(runtime);
+    dbg("compaction_trigger.turn_end.background_error", {
+      mode,
+      message,
+      failures: runtime.midRunCompactionRetry.failures,
+      retryAfter: runtime.midRunCompactionRetry.retryAfter,
+    });
+    if (message !== "Compaction cancelled") {
+      notifySafely(
+        hasUI,
+        ui,
+        `Observational memory: transparent mid-run compaction failed: ${message}${retryInSeconds(delay)}`,
+        "error",
+      );
+    }
+  };
+
+  dbg("compaction_trigger.turn_end.background_start", { mode });
+  let pending: unknown;
+  try {
+    pending = ctx.compact({ mode, onComplete: complete, onError: fail });
+  } catch (error) {
+    if (isStaleExtensionContextError(error)) {
+      settled = true;
+      runtime.compactInFlight = false;
+      throw error;
+    }
+    fail(error);
+    return;
+  }
+  // The callbacks settle every compaction the host runs. Its promise also
+  // covers refusals that skip them: "Compaction already in progress" rejects,
+  // and omp's TUI resolves without a callback when it declines a second
+  // background compaction.
+  Promise.resolve(pending).then(() => fail(new Error("the host did not run the compaction")), fail);
 }
 
 function handleAgentEnd(event: any, ctx: any, runtime: Runtime): void {
