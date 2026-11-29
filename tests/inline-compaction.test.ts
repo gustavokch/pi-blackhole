@@ -25,6 +25,7 @@ import {
   installInlineCompactionAdapter,
   isCompactionEligible,
   parseHostFramePaths,
+  resolveHostBackgroundCompactionMode,
 } from "../src/om/inline-compaction.js";
 import { createPiAgentSessionHarness } from "./fixtures/pi-agent-session.js";
 import { createExtensionApiDouble } from "./fixtures/pi-extension-api.js";
@@ -2207,5 +2208,94 @@ describe("Blackhole inline compaction adapter", () => {
         await rm(fixtureRoot, { recursive: true, force: true });
       }
     });
+  });
+});
+
+describe("host background compaction mode (omp)", () => {
+  /** omp's `session/compact-modes` export, trimmed to the fields read. */
+  const ompCompactModes = {
+    COMPACT_MODES: [
+      { name: "soft", overrides: { methodOrder: ["soft"] } },
+      { name: "snapcompact", overrides: { methodOrder: ["snapcompact"] }, rejectsFocus: true },
+      { name: "handoff", overrides: { methodOrder: ["handoff"] }, background: true },
+    ],
+  };
+  const piCliPath = join(
+    process.cwd(),
+    "node_modules",
+    "@earendil-works",
+    "pi-coding-agent",
+    "dist",
+    "cli.js",
+  );
+  const noPiEntrypoint = join(process.cwd(), "not-a-pi-entrypoint.js");
+
+  it("names the mode the host flags background", async () => {
+    await expect(resolveHostBackgroundCompactionMode(async () => ompCompactModes)).resolves.toBe(
+      "handoff",
+    );
+  });
+
+  it("finds none when no mode is flagged background", async () => {
+    const modes = { COMPACT_MODES: ompCompactModes.COMPACT_MODES.slice(0, 2) };
+    await expect(resolveHostBackgroundCompactionMode(async () => modes)).resolves.toBeUndefined();
+  });
+
+  it("finds none when the mode module cannot be loaded", async () => {
+    const load = async () => {
+      throw new Error("Package subpath './session/compact-modes' is not defined by exports");
+    };
+    await expect(resolveHostBackgroundCompactionMode(load)).resolves.toBeUndefined();
+  });
+
+  it("finds none when the module exports no mode list", async () => {
+    const modes = { COMPACT_MODES: { handoff: { background: true } } };
+    await expect(resolveHostBackgroundCompactionMode(async () => modes)).resolves.toBeUndefined();
+  });
+
+  it("finds none in Pi's own coding-agent package", async () => {
+    await expect(resolveHostBackgroundCompactionMode()).resolves.toBeUndefined();
+  });
+
+  it("reports the host background mode when no Pi AgentSession resolves", async () => {
+    const status = await installHostInlineCompactionAdapter({
+      entrypoint: noPiEntrypoint,
+      stack: "",
+      loadCompactModes: async () => ompCompactModes,
+    });
+
+    expect(status).toStrictEqual({ supported: true, backgroundMode: "handoff" });
+  });
+
+  it("stays unsupported with the AgentSession reason when the host has no background mode", async () => {
+    const status = await installHostInlineCompactionAdapter({
+      entrypoint: noPiEntrypoint,
+      stack: "",
+      loadCompactModes: async () => ({ COMPACT_MODES: [] }),
+    });
+
+    expect(status.reason).toContain("host AgentSession module could not be resolved");
+  });
+
+  it("keeps the Pi AgentSession adapter on a Pi host", async () => {
+    const status = await installHostInlineCompactionAdapter({
+      entrypoint: piCliPath,
+      stack: "",
+      loadCompactModes: async () => ompCompactModes,
+    });
+
+    expect(status).toStrictEqual({ supported: true });
+  });
+
+  it("does not consult host modes once the Pi AgentSession adapter installs", async () => {
+    const loadCompactModes = vi.fn(async () => ompCompactModes);
+
+    await installHostInlineCompactionAdapter({
+      entrypoint: piCliPath,
+      stack: "",
+      loadCompactModes,
+    });
+
+    expect(loadCompactModes).not.toHaveBeenCalled();
   });
 });

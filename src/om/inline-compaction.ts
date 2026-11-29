@@ -128,6 +128,14 @@ interface AdapterRegistry {
 export interface InlineCompactionAdapterStatus {
   supported: boolean;
   reason?: string;
+  /**
+   * A host compaction mode that compacts without aborting the active run
+   * (omp's `handoff`). Set when the host offers one instead of a patchable Pi
+   * `AgentSession`: the turn_end trigger then starts the compaction through
+   * `ctx.compact({ mode })` and the host commits it at its next tool-turn
+   * boundary.
+   */
+  backgroundMode?: string;
 }
 
 export interface InlineCompactionInstallOptions {
@@ -147,6 +155,8 @@ export interface HostInlineCompactionInstallOptions {
   entrypoint?: string;
   stack?: string;
   prepareCompaction?: PrepareCompactionLike;
+  /** Loads the host's compaction-mode table; defaults to omp's module. */
+  loadCompactModes?: () => Promise<unknown>;
 }
 
 export interface PrepareCompactionStatus {
@@ -741,6 +751,12 @@ export async function installHostInlineCompactionAdapter(
   getRegistry().hostCandidateCount = attemptedCount;
 
   if (supportedStatus) return supportedStatus;
+
+  // No patchable Pi AgentSession. omp is one compiled binary, so there is no
+  // module on disk to patch, but it can compact in the background itself.
+  const backgroundMode = await resolveHostBackgroundCompactionMode(options.loadCompactModes);
+  if (backgroundMode) return { supported: true, backgroundMode };
+
   const details = failureReasons.length > 0 ? ` (${failureReasons.join("; ")})` : "";
   return {
     supported: false,
@@ -748,6 +764,32 @@ export async function installHostInlineCompactionAdapter(
       "Blackhole inline compaction is unavailable: host AgentSession module could not be resolved" +
       details,
   };
+}
+
+/**
+ * Name of the first host compaction mode flagged `background`, which compacts
+ * from a snapshot without aborting the run and commits at the next tool-turn
+ * boundary (omp's `/handoff`). Pi exports no such module, so it resolves
+ * `undefined` there, as it does for a table without a background mode.
+ */
+export async function resolveHostBackgroundCompactionMode(
+  // omp rewrites only literal specifiers, so this one must stay literal.
+  loadCompactModes: () => Promise<unknown> = () =>
+    import("@earendil-works/pi-coding-agent/session/compact-modes"),
+): Promise<string | undefined> {
+  let modes: unknown;
+  try {
+    modes = ((await loadCompactModes()) as { COMPACT_MODES?: unknown } | undefined)?.COMPACT_MODES;
+  } catch {
+    return undefined;
+  }
+  if (!Array.isArray(modes)) return undefined;
+  for (const mode of modes) {
+    if (!mode || typeof mode !== "object") continue;
+    const { name, background } = mode as { name?: unknown; background?: unknown };
+    if (background === true && typeof name === "string" && name.length > 0) return name;
+  }
+  return undefined;
 }
 
 export function installInlineCompactionAdapter(
